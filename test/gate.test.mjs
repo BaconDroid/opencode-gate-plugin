@@ -523,3 +523,23 @@ test("a per-provider response timeout above maxHoldMs is reported and capped", a
     /p: responseTimeoutMs 5000 exceeds maxHoldMs 100; using 100/,
   )
 })
+
+test("an exhausted answer is recorded even after the watchdog released the lease", async () => {
+  const { hooks, lockDir } = await harness({ p: { concurrency: 1 } }, { responseTimeoutMs: 30 })
+  const req = request()
+  await hooks["http.request"]({ model: { providerID: "p" }, request: req, sessionID: "ses_late_wallet" })
+  await sleep(80)
+
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"error":{"message":"quota exceeded"}}'))
+      controller.close()
+    },
+  })
+  const late = { model: { providerID: "p" }, request: req, sessionID: "ses_late_wallet", response: new Response(body, { status: 429 }) }
+  await hooks["http.response"](late)
+  await late.response.text().catch(() => {})
+
+  const state = JSON.parse(readFileSync(join(lockDir, "exhausted.json"), "utf8"))
+  assert.ok(state.p > Date.now(), "the allowance is recorded against the group")
+})

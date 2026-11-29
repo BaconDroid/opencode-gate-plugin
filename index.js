@@ -802,7 +802,7 @@ export default {
       const responseTimeoutMs = timingFor(providerID, "responseTimeoutMs")
       const who = whoOf(event)
       const started = Date.now()
-      requestContexts.set(event.request, { sessionID: event.sessionID, group })
+      requestContexts.set(event.request, { sessionID: event.sessionID, providerID, group })
       if (budget.saturated && options.log) {
         const line = `${providerID}: waiting for a free slot (local=${budget.local}/${budget.limit}) for ${who}`
         console.error(`[opencode-gate-plugin] ${line}`)
@@ -850,12 +850,14 @@ export default {
       const lease = leases.get(event.request)
       // The context outlives the lease. A request that timed out waiting for a
       // slot never had one, and a watchdog releases one before a late response
-      // arrives; either way the response still says whether the group served
-      // this session, so the record is read before the lease guard.
+      // arrives; either way the response still names the provider and the group
+      // it was aimed at, which is what the hold reset and the allowance check
+      // need.
       const context = requestContexts.get(event.request)
       if (context) requestContexts.delete(event.request)
 
       const response = event.response
+      const providerID = lease?.providerID ?? context?.providerID
 
       // A response that arrived at all means the group served this session, so
       // the run of concurrency holds from earlier is over.
@@ -865,6 +867,40 @@ export default {
         if (sessionID && group) concurrencyHolds.delete(`${sessionID}:${group}`)
       }
 
+      // The allowance can be reported with several status codes. Command Code
+      // answers a 400 for an empty balance, AIReiter and OpenCode Go answer a
+      // 429, and a 402 is the plain payment-required answer.
+      //
+      // The check runs even when the lease is gone: a response can arrive after
+      // the watchdog released the slot, and a dead allowance is worth recording
+      // whether or not the request was still holding one. The body is buffered
+      // rather than cloned for the reason `bufferBody` states.
+      const reported = response.status === 400 || response.status === 402 || response.status === 429
+      if (reported && providerID && response.body) {
+        const buffered = await bufferBody(response.body)
+        if (buffered.text && Routing.isExhaustedResponse(response.status, buffered.text)) {
+          const resetSeconds = Routing.parseResetSeconds(buffered.text)
+          const until = Date.now() + (resetSeconds ? resetSeconds * 1000 : options.routing.exhaustedTtlMs)
+          if (!exhaustedProviders().has(providerID)) {
+            markExhausted(providerID, until)
+            if (options.log) {
+              const when = resetSeconds
+                ? `resets in ${Math.round(resetSeconds / 3600)}h`
+                : `for ${Math.round(options.routing.exhaustedTtlMs / 60000)}min`
+              const line = `${providerID}: allowance exhausted, skipping it until it ${when}`
+              console.error(`[opencode-gate-plugin] ${line}`)
+              writeLog(options.logFile, `exhausted ${line}`)
+            }
+          }
+        }
+        event.response = new Response(buffered.reader, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        })
+      }
+
+      // Whatever follows only concerns the slot the lease is holding.
       if (!lease) return
       leases.delete(event.request)
       if (lease.watchdog) clearTimeout(lease.watchdog)
@@ -894,7 +930,7 @@ export default {
         if (typeof hold.unref === "function") hold.unref()
       }
 
-      const body = response.body
+      const body = event.response.body
       if (!body) {
         finish()
         return
@@ -909,34 +945,7 @@ export default {
       // quota resets, so the router skips it in the meantime. A provider that is
       // merely saturated is not exhausted: it comes back into rotation as soon
       // as it has a free slot.
-      //
-      // The body is buffered rather than cloned, because cloning a response
-      // locks the stream it was taken from.
-      let reader
-      // The allowance can be reported with several status codes. Command Code
-      // answers a 400 for an empty balance, AIReiter and OpenCode Go answer a
-      // 429, and a 402 is the plain payment-required answer.
-      if (response.status === 400 || response.status === 402 || response.status === 429) {
-        const buffered = await bufferBody(body)
-        if (buffered.text && Routing.isExhaustedResponse(response.status, buffered.text)) {
-          const resetSeconds = Routing.parseResetSeconds(buffered.text)
-          const until = Date.now() + (resetSeconds ? resetSeconds * 1000 : options.routing.exhaustedTtlMs)
-          if (!exhaustedProviders().has(lease.providerID)) {
-            markExhausted(lease.providerID, until)
-            if (options.log) {
-              const when = resetSeconds
-                ? `resets in ${Math.round(resetSeconds / 3600)}h`
-                : `for ${Math.round(options.routing.exhaustedTtlMs / 60000)}min`
-              const line = `${lease.providerID}: allowance exhausted, skipping it until it ${when}`
-              console.error(`[opencode-gate-plugin] ${line}`)
-              writeLog(options.logFile, `exhausted ${line}`)
-            }
-          }
-        }
-        reader = buffered.reader
-      } else {
-        reader = body.getReader()
-      }
+      const reader = body.getReader()
       const stream = new ReadableStream({
         async pull(controller) {
           try {
