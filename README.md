@@ -155,7 +155,7 @@ A provider that is not listed is not gated.
 | `log` | `true` for the default `lockDir`, `false` otherwise | Record the gate's activity in `logFile`. A different `lockDir` belongs to a test or a second instance, and its records must not land in the live log, so such a deployment logs only when it asks to. With the log off, nothing is written to the file; the ungated-request records (`timeout`, `unavailable`) and configuration problems still reach stderr. |
 | `holdModelOnConcurrencyError` | `true` | Retry a request the provider rejected for concurrency on the same model, instead of letting the fallback chain advance. See below. |
 | `concurrencyRetryDelayMs` | `2000` | How long to wait before retrying a request the provider rejected for concurrency. The provider's `Retry-After` wins when it asks for longer. |
-| `maxConcurrencyHolds` | `3` | How many concurrency rejections in a row the gate holds one session on one budget group before it stops answering the retry hook. Past the cap the agent's chain is left to advance, which is the only way a long saturation makes progress. See below. |
+| `maxConcurrencyHolds` | `3` | How many concurrency rejections in a row the gate holds one session on one budget group before it stops answering the retry hook. Past the cap the decision is the host's again, and oh-my-opencode-slim absorbs up to its `fallback.maxRetries` further host retries before it switches the session's model - that hand-over is what lets a long saturation make progress. See below. |
 | `holdReleaseForRetryAfter` | `false` | Keep the slot for the provider's `Retry-After` after the response ends, in case the provider still counts the finished request as in flight. Capped at 60s and always ended by `maxHoldMs`. Off by default: releasing the instant the body ends has been correct for every provider observed, and holding costs throughput. |
 
 ## How it works
@@ -196,8 +196,9 @@ The plugin still hooks `session.hook("retry")`, for three reasons:
   saturation into no progress: the request waits for a slot, times out, is sent
   ungated, is rejected, and is held on the same model again, cycle after cycle,
   while oh-my-opencode-slim keeps absorbing the retries it sees. Past the cap
-  the hook leaves the decision alone, and the chain is free to advance to a
-  provider that can answer.
+  the hook leaves the decision alone; oh-my-opencode-slim then absorbs up to its
+  `fallback.maxRetries` host retries and switches the session's model once that
+  budget is spent, on the same rule it applies to any other failing provider.
 
 An exhausted group is never held: its allowance is gone until a known reset
 time, so no retry against it can succeed. The hook answers `{retry: false}`

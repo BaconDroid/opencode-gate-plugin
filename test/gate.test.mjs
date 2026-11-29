@@ -515,3 +515,11 @@ test("a request that times out waiting for a slot writes no log file when the lo
   await hooks["http.request"]({ model: { providerID: "p" }, request: request(), sessionID: "ses_waiter" })
   assert.equal(existsSync(join(lockDir, "gate.log")), false)
 })
+
+test("a per-provider response timeout above maxHoldMs is reported and capped", async () => {
+  const { lockDir } = await harness({ p: { concurrency: 1, responseTimeoutMs: 5000 } }, { maxHoldMs: 100, log: true })
+  assert.match(
+    readFileSync(join(lockDir, "gate.log"), "utf8"),
+    /p: responseTimeoutMs 5000 exceeds maxHoldMs 100; using 100/,
+  )
+})

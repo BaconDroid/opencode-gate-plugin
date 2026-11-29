@@ -515,6 +515,18 @@ export default {
       }
     }
 
+    // A per-provider response timeout above `maxHoldMs` is capped by `timingFor`,
+    // so the request would be given a watchdog and an expiring lease that
+    // disagree. Report the value that will not be honoured.
+    for (const [providerID, entry] of Object.entries(options.providers)) {
+      if (!entry || typeof entry !== "object") continue
+      const requested = entry.responseTimeoutMs
+      if (!Number.isFinite(requested) || requested <= options.maxHoldMs) continue
+      const line = `${providerID}: responseTimeoutMs ${requested} exceeds maxHoldMs ${options.maxHoldMs}; using ${options.maxHoldMs}`
+      console.error(`[opencode-gate-plugin] ${line}`)
+      if (options.log) writeLog(options.logFile, `conflict ${line}`)
+    }
+
     if (options.log) {
       const summary = Object.entries(options.providers)
         .map(([providerID, entry]) => {
@@ -539,12 +551,16 @@ export default {
      * A per-provider override of a global timing option. An entry left as a
      * bare number has no overrides, and a non-positive or non-finite value is
      * treated as absent, so an older providers file keeps working unchanged.
+     *
+     * A response timeout is capped at `maxHoldMs`, because the lease and the
+     * slot reaper both expire at that point: a longer one would name a watchdog
+     * that can never fire before the slot is gone.
      */
     const timingFor = (providerID, key) => {
       const entry = options.providers[providerID]
       const value = entry && typeof entry === "object" ? entry[key] : undefined
-      if (Number.isFinite(value) && value > 0) return value
-      return options[key]
+      const base = Number.isFinite(value) && value > 0 ? value : options[key]
+      return key === "responseTimeoutMs" ? Math.min(base, options.maxHoldMs) : base
     }
 
     const whoOf = (event) =>
