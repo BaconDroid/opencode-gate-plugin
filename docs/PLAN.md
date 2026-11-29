@@ -241,6 +241,23 @@ Ordered by value. Each item is an issue with acceptance criteria.
    ranking check for models whose window may straddle the working day, which
    belongs to `opencode-stack`'s preset validators, and the `fallbacks` map in
    `src/routing.js`.
+8. ~~**[#7] Stop holding one model past a saturation it cannot resolve.**~~
+   **Done.** `maxConcurrencyHolds` caps the consecutive holds per session and
+   budget group, so the chain can advance; a group whose allowance is gone is
+   not held at all.
+9. ~~**[#7] Bound the wait per provider.**~~ **Done.** `acquireTimeoutMs` and
+   `responseTimeoutMs` can be set on a provider entry, so a single-slot
+   provider can wait longer than a pool provider, and a provider that answers
+   slowly gets its own watchdog.
+10. ~~**[#7] Keep test runs out of the live log.**~~ **Done.** `log` is on by
+    default only for the default `lockDir`, and `exhausted.json` now drops
+    entries whose reset time has passed when it is read.
+11. **[#7] Transport failures and endpoint rotation.** ECONNRESET, TLS errors
+    and truncated streams are not concurrency problems, and the gate cannot
+    release the lease of the request that failed: the `retry` event carries no
+    request identity, only the session, the agent and the model. Endpoint
+    rotation belongs to the provider configuration, not to the gate.
+
 
 ## Decisions already taken
 
