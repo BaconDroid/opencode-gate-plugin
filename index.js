@@ -473,6 +473,12 @@ export default {
     // receives the same Request instance the request hook saw, so the two halves
     // of a lease meet here.
     const leases = new WeakMap()
+    // Maps the outgoing Request object to the session and budget group it
+    // belongs to, whether or not it ever took a slot. A request that timed out
+    // waiting, or whose watchdog already released the lease, still has a
+    // response, and that response says whether the group served this session
+    // after all - which is what ends a run of concurrency holds.
+    const requestContexts = new WeakMap()
 
     /**
      * The budget a provider id draws from. Providers that name the same group
@@ -780,6 +786,7 @@ export default {
       const responseTimeoutMs = timingFor(providerID, "responseTimeoutMs")
       const who = whoOf(event)
       const started = Date.now()
+      requestContexts.set(event.request, { sessionID: event.sessionID, group })
       if (budget.saturated && options.log) {
         const line = `${providerID}: waiting for a free slot (local=${budget.local}/${budget.limit}) for ${who}`
         console.error(`[opencode-gate-plugin] ${line}`)
@@ -793,13 +800,13 @@ export default {
         // shared, so the request goes out ungated and the reason is recorded.
         const line = `${providerID}: gate unavailable (${error?.code ?? error}), sending ungated for ${who}`
         console.error(`[opencode-gate-plugin] ${line}`)
-        writeLog(options.logFile, `unavailable ${line}`)
+        if (options.log) writeLog(options.logFile, `unavailable ${line}`)
         return
       }
       if (!release) {
         const line = `${providerID}: timed out waiting for a slot after ${acquireTimeoutMs}ms, sending ungated for ${who}`
         console.error(`[opencode-gate-plugin] ${line}`)
-        writeLog(options.logFile, `timeout ${line}`)
+        if (options.log) writeLog(options.logFile, `timeout ${line}`)
         return
       }
       const waited = Date.now() - started
@@ -825,18 +832,26 @@ export default {
     // is held until the body is fully consumed or the stream is torn down.
     await ctx.session.hook("http.response", async (event) => {
       const lease = leases.get(event.request)
-      if (!lease) return
-      leases.delete(event.request)
-      if (lease.watchdog) clearTimeout(lease.watchdog)
+      // The context outlives the lease. A request that timed out waiting for a
+      // slot never had one, and a watchdog releases one before a late response
+      // arrives; either way the response still says whether the group served
+      // this session, so the record is read before the lease guard.
+      const context = requestContexts.get(event.request)
+      if (context) requestContexts.delete(event.request)
 
       const response = event.response
 
       // A response that arrived at all means the group served this session, so
       // the run of concurrency holds from earlier is over.
       if (response.status < 400) {
-        const sessionID = lease.owner?.sessionID ?? event.sessionID
-        concurrencyHolds.delete(`${sessionID}:${lease.group ?? groupOf(lease.providerID)}`)
+        const sessionID = lease?.owner?.sessionID ?? context?.sessionID ?? event.sessionID
+        const group = lease?.group ?? context?.group
+        if (sessionID && group) concurrencyHolds.delete(`${sessionID}:${group}`)
       }
+
+      if (!lease) return
+      leases.delete(event.request)
+      if (lease.watchdog) clearTimeout(lease.watchdog)
 
       // With `holdReleaseForRetryAfter` the slot outlives the response by the
       // provider's `Retry-After`, because the provider may still count the

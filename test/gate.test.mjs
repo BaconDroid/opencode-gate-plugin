@@ -486,3 +486,32 @@ test("an expired allowance is dropped from exhausted.json when the state is read
   assert.equal("plan" in state, false)
   assert.ok(state.other > Date.now(), "a live entry is kept")
 })
+
+test("a response that succeeded resets the hold count even when the lease is gone", async () => {
+  const { hooks } = await harness({ p: { concurrency: 1 } }, { maxConcurrencyHolds: 1, responseTimeoutMs: 30 })
+  await concurrencyCycle(hooks, "ses_late", { retry: true, delay: 0 })
+  await concurrencyCycle(hooks, "ses_late", { retry: true, delay: 0 })
+
+  const req = request()
+  await hooks["http.request"]({ model: { providerID: "p" }, request: req, sessionID: "ses_late" })
+  await sleep(80)
+  const body = new ReadableStream({ start(controller) { controller.close() } })
+  const late = {
+    model: { providerID: "p" },
+    request: req,
+    sessionID: "ses_late",
+    response: new Response(body, { status: 200 }),
+  }
+  await hooks["http.response"](late)
+  await late.response.text().catch(() => {})
+
+  const after = await concurrencyCycle(hooks, "ses_late", { retry: true, delay: 0 })
+  assert.equal(after.delay, 2000, "the response that outlived its lease still ends the run of holds")
+})
+
+test("a request that times out waiting for a slot writes no log file when the log is off", async () => {
+  const { hooks, lockDir } = await harness({ p: { concurrency: 1, acquireTimeoutMs: 20 } })
+  await hooks["http.request"]({ model: { providerID: "p" }, request: request(), sessionID: "ses_holder" })
+  await hooks["http.request"]({ model: { providerID: "p" }, request: request(), sessionID: "ses_waiter" })
+  assert.equal(existsSync(join(lockDir, "gate.log")), false)
+})
