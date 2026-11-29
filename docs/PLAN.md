@@ -133,6 +133,62 @@ empty subscription.
 
 See [#5](https://github.com/BaconDroid/opencode-gate-plugin/issues/5).
 
+## Discounted hours: one entry per model, one rate
+
+Some plans price the same model differently depending on the hour. The Alibaba
+Token Plan discounts six models by 50-60% between 22:00 and 08:00 UTC+8, which is
+09:00-19:00 US Eastern - the working day of this deployment - so the discounted
+rate is the rate actually paid for the work, and the pricing table carries it
+deliberately.
+
+That coincidence is the whole answer: a model needs **one** chain entry and
+**one** rate. The alternative, letting a model appear twice so that its
+full-price rank can still beat the next model once its window closes, does not
+survive contact with oh-my-opencode-slim. `selectFallbackModel` marks the failing
+model in `sessionTried` and then takes
+`chain.find((model) => !tried.has(model) && ...)`, where that set holds the
+`provider/model` strings built by `resolveChain` from `entry.id` alone. A second
+entry with the same id is skipped as already tried, and is reachable only through
+the sticky-fallback branch that runs once the whole chain has been walked. Two
+entries would need two ids, which means a second provider alias on the same
+endpoint and the same key - sharing the gate's budget group, carrying its own
+pricing row, and resolved by the catalog for scoring. A lot of machinery for a
+second rank.
+
+One rate is right whenever the discount window fully contains or fully excludes
+the hours the deployment works. It is wrong only when the working day straddles
+the boundary, because then the order of the candidates genuinely changes with the
+hour.
+
+### What keeps that decision honest
+
+`scripts/select-models.py` can tell the two cases apart without a new mechanism:
+score the candidates once with the discounted row and once with the peak row, and
+compare the resulting orders. Same order - one row, at the rate that applies to
+the working hours, and nothing else to maintain. Different order - the deployment
+works on both sides of the boundary, and that is the point where a second model
+entry, or routing that knows the hour, earns its cost. The check belongs next to
+the existing preset validators, so the assumption is verified rather than
+restated.
+
+The gate stays out of it either way. It holds no price data, and the hook surface
+cannot change a model mid-turn: the model is part of the request body before
+`http.request` fires.
+
+### A fallback per provider
+
+Independent of hours, the routing fallback is global today
+(`routing.localFallback`, appended to every chain). A `fallbacks` map keyed by
+provider - `{ "aireiter": "llama.cpp/qwen3.6-35b-a3b" }` - lets a provider that
+runs dry point at its own neighbour instead of the shared last resort. Precedence:
+an allowed chain candidate, then the provider's fallback, then
+`routing.localFallback`; a fallback target is checked like any other candidate, so
+the walk cannot land on a provider whose allowance is gone.
+
+That one is a small change in `src/routing.js`: a lookup before the existing
+`selectLocalFallback` call. It needs no configuration format of its own beyond the
+map.
+
 ## Work
 
 Ordered by value. Each item is an issue with acceptance criteria.
@@ -151,6 +207,13 @@ Ordered by value. Each item is an issue with acceptance criteria.
 6. **[#6] Honour `Retry-After` on release.** Currently unobservable: the live
    runs produced zero 429s, so the immediate release is already correct in
    practice. It is worth confirming rather than assuming.
+7. **One rate per discounted model, and a per-provider fallback.** Decided in
+   [Discounted hours](#discounted-hours-one-entry-per-model-one-rate) above: a
+   model keeps one chain entry, and a second entry for its peak period would not
+   be walked by oh-my-opencode-slim. Two follow-ups, neither an issue yet: the
+   ranking check for models whose window may straddle the working day, which
+   belongs to `opencode-stack`'s preset validators, and the `fallbacks` map in
+   `src/routing.js`.
 
 ## Decisions already taken
 
