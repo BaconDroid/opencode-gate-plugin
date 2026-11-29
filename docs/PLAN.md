@@ -137,9 +137,11 @@ See [#5](https://github.com/BaconDroid/opencode-gate-plugin/issues/5).
 
 Some plans price the same model differently depending on the hour. The Alibaba
 Token Plan discounts six models by 50-60% between 22:00 and 08:00 UTC+8, which is
-09:00-19:00 US Eastern - the working day of this deployment - so the discounted
-rate is the rate actually paid for the work, and the pricing table carries it
-deliberately.
+09:00-19:00 US Eastern under standard time and 10:00-20:00 under daylight time -
+China keeps one offset all year, so the local translation moves with the
+deployment's own clock. The pricing table carries the discounted rate for those
+six, deliberately: the window is the working day, not an occasional hour a model
+might hit.
 
 That coincidence is the whole answer: a model needs **one** chain entry and
 **one** rate. The alternative, letting a model appear twice so that its
@@ -157,19 +159,29 @@ second rank.
 
 One rate is right whenever the discount window fully contains or fully excludes
 the hours the deployment works. It is wrong only when the working day straddles
-the boundary, because then the order of the candidates genuinely changes with the
-hour.
+the boundary, and that question is about the schedule, not about the ranking:
+with a 09:00 start the summer working day begins an hour before the window opens,
+so for that hour the peak row is the correct one even though the rest of the day
+is discounted.
 
 ### What keeps that decision honest
 
-`scripts/select-models.py` can tell the two cases apart without a new mechanism:
-score the candidates once with the discounted row and once with the peak row, and
-compare the resulting orders. Same order - one row, at the rate that applies to
-the working hours, and nothing else to maintain. Different order - the deployment
-works on both sides of the boundary, and that is the point where a second model
-entry, or routing that knows the hour, earns its cost. The check belongs next to
-the existing preset validators, so the assumption is verified rather than
-restated.
+Two questions, in this order, and `scripts/select-models.py` can answer both
+without a new mechanism.
+
+First, does the working schedule cross the window boundary? That is a comparison
+of the schedule with the window in both offsets, and it decides on its own
+whether one rate can be right. If the work sits entirely inside or entirely
+outside the window, the answer is one row, at that window's rate, whatever the
+rankings say - two orders that differ only in positions the schedule never
+reaches buy nothing.
+
+Second, only when the schedule does cross the boundary: does the order actually
+change across it? Score the candidates once with the discounted row and once with
+the peak row and compare. A different order there means a fixed chain is wrong
+for part of the day, and that is the point where a second model entry, or routing
+that knows the hour, earns its cost. The check belongs next to the existing preset
+validators, so the assumption is verified rather than restated.
 
 The gate stays out of it either way. It holds no price data, and the hook surface
 cannot change a model mid-turn: the model is part of the request body before
@@ -178,16 +190,31 @@ cannot change a model mid-turn: the model is part of the request body before
 ### A fallback per provider
 
 Independent of hours, the routing fallback is global today
-(`routing.localFallback`, appended to every chain). A `fallbacks` map keyed by
-provider - `{ "aireiter": "llama.cpp/qwen3.6-35b-a3b" }` - lets a provider that
-runs dry point at its own neighbour instead of the shared last resort. Precedence:
-an allowed chain candidate, then the provider's fallback, then
-`routing.localFallback`; a fallback target is checked like any other candidate, so
-the walk cannot land on a provider whose allowance is gone.
+(`routing.localFallback`), and it reaches a session by two different routes. For
+an agent that has a chain, `Routing.withLocalFallback` appends it to every chain
+once at setup, so it is an ordinary last chain entry. For an agent whose preset
+names no chain, there is no list to append to and the `prompt` hook calls
+`Routing.selectLocalFallback` directly.
 
-That one is a small change in `src/routing.js`: a lookup before the existing
-`selectLocalFallback` call. It needs no configuration format of its own beyond the
-map.
+A `fallbacks` map keyed by provider - `{ "aireiter": "llama.cpp/qwen3.6-35b-a3b" }`
+- has to be consulted on both routes, and on the first one it cannot simply sit
+before `selectLocalFallback`, which chain agents never reach:
+
+- **Chain path**: when the walk over a chain's entries finds no candidate that is
+  allowed - every one saturated, exhausted or out of its window - the provider
+  being left gets one more try, its own fallback, and the appended shared entry is
+  used only if that fails too.
+- **No-chain path**: at the `selectLocalFallback` call site, the provider's
+  fallback is tried before the shared one.
+
+Precedence is the same on both: an allowed chain candidate, then the provider's
+fallback, then `routing.localFallback`. A fallback target is checked like any
+other candidate, so the walk cannot land on a model that is itself unavailable, and
+the check is against the provider it would be leaving rather than against the
+provider of the model that just failed.
+
+That is a small change in `src/routing.js` plus one call in the `prompt` hook. It
+needs no configuration format of its own beyond the map.
 
 ## Work
 
