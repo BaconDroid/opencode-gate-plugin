@@ -349,7 +349,7 @@ A held slot also records who holds it, under
 `<lockDir>/<group>/slot-<n>/owner`:
 
 ```json
-{ "pid": 4021, "sessionID": "ses_9f21c4", "agent": "orchestrator", "providerID": "aireiter", "since": 1795368008350 }
+{ "pid": 4021, "sessionID": "ses_9f21c4", "agent": "orchestrator", "providerID": "aireiter", "kind": "primary", "since": 1795368008350 }
 ```
 
 The slot directory is the only state a waiter needs, so the gate keeps that file

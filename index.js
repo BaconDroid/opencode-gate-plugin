@@ -368,6 +368,8 @@ class SharedSlots {
   }
 }
 
+const MAX_TIMEOUT = 2_147_483_647
+
 /**
  * The budget a provider draws from. Combines a process-local counter, so
  * waiters inside one OpenCode instance are served in arrival order, with
@@ -377,6 +379,7 @@ class SharedSlots {
  */
 class Budget {
   #queue = []
+  #head = 0
   #pollTimer = undefined
   #pollIntervalMs = 0
 
@@ -401,50 +404,93 @@ class Budget {
     if (this.limit <= 0) return () => {}
     this.#pollIntervalMs = pollIntervalMs
     const deadline = Date.now() + timeoutMs
-    return new Promise((resolve) => {
-      const entry = { owner, done: false, timer: undefined, resolve }
-      entry.finish = (value) => {
+    return new Promise((resolve, reject) => {
+      const entry = { owner, done: false, timer: undefined, resolve, reject }
+      entry.finish = (value, dequeued = false) => {
         if (entry.done) return
         entry.done = true
         if (entry.timer) clearTimeout(entry.timer)
-        const at = this.#queue.indexOf(entry)
-        if (at !== -1) this.#queue.splice(at, 1)
+        if (!dequeued) {
+          const at = this.#queue.indexOf(entry, this.#head)
+          if (at !== -1) this.#queue.splice(at, 1)
+        }
         resolve(value)
       }
-      entry.timer = setTimeout(() => {
-        entry.finish(undefined)
-        this.#pump()
-      }, Math.max(0, deadline - Date.now()))
+      entry.fail = (error) => {
+        if (entry.done) return
+        entry.done = true
+        if (entry.timer) clearTimeout(entry.timer)
+        const at = this.#queue.indexOf(entry, this.#head)
+        if (at !== -1) this.#queue.splice(at, 1)
+        reject(error)
+      }
+      // setTimeout clamps a delay above 2^31-1 ms to 1 ms, which would fire an
+      // oversized acquire timeout at once; arm in bounded increments instead.
+      const arm = () => {
+        const remaining = deadline - Date.now()
+        entry.timer = setTimeout(() => {
+          if (Date.now() < deadline) {
+            arm()
+            return
+          }
+          entry.finish(undefined)
+          this.#pump()
+        }, Math.min(Math.max(remaining, 0), MAX_TIMEOUT))
+      }
+      arm()
       this.#queue.push(entry)
-      this.#pump()
+      try {
+        this.#pump()
+      } catch (error) {
+        entry.fail(error)
+      }
     })
   }
 
   /**
-   * Admits the head of the queue while a slot is available. The head alone
+   * Admits waiters in arrival order while slots are available. The head alone
    * asks the shared slots for admission, so ordering holds across waiters in
    * this process; when the shared slots say no, the head keeps its place and
-   * retries on the poll interval while every later waiter stays queued.
+   * retries on the poll interval while every later waiter stays queued. A lock
+   * error fails exactly one waiter through the hook's "gate unavailable" path
+   * instead of escaping a timer callback.
    */
   #pump() {
-    const head = this.#queue[0]
-    if (!head) return
     while (this.local < this.limit) {
-      const slot = this.shared ? this.shared.tryAcquire(head.owner) : this.local
+      const head = this.#queue[this.#head]
+      if (!head) return
+      let slot
+      try {
+        slot = this.shared ? this.shared.tryAcquire(head.owner) : this.local
+      } catch (error) {
+        head.fail(error)
+        continue
+      }
       if (slot === undefined) {
         if (!this.#pollTimer) {
           this.#pollTimer = setTimeout(() => {
             this.#pollTimer = undefined
             this.#pump()
-          }, this.#pollIntervalMs)
+          }, Math.min(this.#pollIntervalMs, MAX_TIMEOUT))
         }
         return
       }
       this.local++
       const release = this.#lease(slot)
-      this.#queue.shift()
-      head.finish(release)
-      if (!this.#queue[0]) return
+      this.#dequeue()
+      head.finish(release, true)
+    }
+  }
+
+  #dequeue() {
+    this.#queue[this.#head] = undefined
+    this.#head++
+    if (this.#head === this.#queue.length) {
+      this.#queue.length = 0
+      this.#head = 0
+    } else if (this.#head > 32 && this.#head * 2 >= this.#queue.length) {
+      this.#queue.splice(0, this.#head)
+      this.#head = 0
     }
   }
 
@@ -868,7 +914,7 @@ export default {
         return
       }
       const waited = Date.now() - started
-      if (waited > 0 && options.log) {
+      if (options.log) {
         writeLog(options.logFile, `acquired ${providerID} waited=${waited}ms for ${who} kind=${kind}`)
       }
       // A response that never arrives leaves the lease held. The watchdog

@@ -565,6 +565,9 @@ test("the wait and acquired log lines record the request kind", async () => {
   const log = readFileSync(join(lockDir, "gate.log"), "utf8")
   assert.match(log, /wait p: waiting for a free slot \(local=1\/1\) for ses_kind kind=title/)
   assert.match(log, /acquired p waited=\d+ms for ses_kind kind=title/)
+  // The holder's own acquisition logs immediately, so a hook that hardcoded
+  // one kind would fail here instead of passing on a single sample.
+  assert.match(log, /acquired p waited=\d+ms for ses_kind kind=primary/)
 })
 
 test("waiters are admitted in arrival order", async () => {
@@ -591,6 +594,9 @@ test("waiters are admitted in arrival order", async () => {
   await sleep(30)
   const second = arrive("second", 0)
   await sleep(30)
+  // Neither waiter may complete while the holder owns the only slot: if the
+  // gate admitted them ungated, the order below would pass without FIFO.
+  assert.equal(admitted.length, 0, `waiters completed before release: ${admitted.join(", ")}`)
   const released = hooks["http.response"]({
     model: { providerID: "p" },
     request: held,
