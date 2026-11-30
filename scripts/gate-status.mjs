@@ -66,6 +66,7 @@ function readOwner(slotPath) {
     sessionID: nonEmpty(parsed.sessionID),
     agent: nonEmpty(parsed.agent),
     providerID: nonEmpty(parsed.providerID),
+    requestKind: nonEmpty(parsed.kind),
     since: Number.isFinite(parsed.since) ? parsed.since : undefined,
   }
 }
@@ -100,6 +101,7 @@ function readSlots(groupPath, now, responseTimeoutMs) {
       sessionID: owner.sessionID,
       agent: owner.agent,
       providerID: owner.providerID,
+      requestKind: owner.requestKind,
       pid: owner.pid,
       owner: owner.kind,
       leaked: ageMs > responseTimeoutMs,

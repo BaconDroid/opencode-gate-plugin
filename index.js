@@ -368,12 +368,21 @@ class SharedSlots {
   }
 }
 
+const MAX_TIMEOUT = 2_147_483_647
+
 /**
  * The budget a provider draws from. Combines a process-local counter, so
- * waiters inside one OpenCode instance are served in order, with shared slots,
- * so instances that share an API key cannot each take the whole budget.
+ * waiters inside one OpenCode instance are served in arrival order, with
+ * shared slots, so instances that share an API key cannot each take the whole
+ * budget. Only the head of the local queue touches the shared slots, so a
+ * later arrival cannot be admitted while an earlier one is still waiting.
  */
 class Budget {
+  #queue = []
+  #head = 0
+  #pollTimer = undefined
+  #pollIntervalMs = 0
+
   constructor(limit, shared, maxHoldMs) {
     this.limit = limit
     this.shared = shared
@@ -393,18 +402,116 @@ class Budget {
    */
   async acquire(timeoutMs, pollIntervalMs, owner) {
     if (this.limit <= 0) return () => {}
+    this.#pollIntervalMs = pollIntervalMs
     const deadline = Date.now() + timeoutMs
-    while (true) {
-      if (this.local < this.limit) {
-        const slot = this.shared ? this.shared.tryAcquire(owner) : this.local
-        if (slot !== undefined) {
-          this.local++
-          return this.#lease(slot)
+    return new Promise((resolve, reject) => {
+      const entry = { owner, done: false, timer: undefined, resolve, reject }
+      entry.finish = (value, dequeued = false) => {
+        if (entry.done) return
+        entry.done = true
+        if (entry.timer) clearTimeout(entry.timer)
+        if (!dequeued) {
+          const at = this.#queue.indexOf(entry, this.#head)
+          if (at !== -1) this.#queue.splice(at, 1)
         }
+        this.#dropPollTimerWhenIdle()
+        resolve(value)
       }
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) return undefined
-      await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)))
+      entry.fail = (error) => {
+        if (entry.done) return
+        entry.done = true
+        if (entry.timer) clearTimeout(entry.timer)
+        const at = this.#queue.indexOf(entry, this.#head)
+        if (at !== -1) this.#queue.splice(at, 1)
+        this.#dropPollTimerWhenIdle()
+        reject(error)
+      }
+      // setTimeout clamps a delay above 2^31-1 ms to 1 ms, which would fire an
+      // oversized acquire timeout at once; arm in bounded increments instead.
+      const arm = () => {
+        const remaining = deadline - Date.now()
+        entry.timer = setTimeout(() => {
+          if (Date.now() < deadline) {
+            arm()
+            return
+          }
+          entry.finish(undefined)
+          this.#pump()
+        }, Math.min(Math.max(remaining, 0), MAX_TIMEOUT))
+      }
+      // The timeout must stay ref'd: an unref'd timer lets the event loop drain
+      // mid-wait, which cancels the acquire and silently sends the request
+      // ungated (the suite caught this as ERR_TEST_FAILURE).
+      arm()
+      this.#queue.push(entry)
+      try {
+        this.#pump()
+      } catch (error) {
+        entry.fail(error)
+      }
+    })
+  }
+
+  /**
+   * Admits waiters in arrival order while slots are available. The head alone
+   * asks the shared slots for admission, so ordering holds across waiters in
+   * this process; when the shared slots say no, the head keeps its place and
+   * retries on the poll interval while every later waiter stays queued. A lock
+   * error fails exactly one waiter through the hook's "gate unavailable" path
+   * instead of escaping a timer callback.
+   */
+  #pump() {
+    while (this.local < this.limit) {
+      const head = this.#queue[this.#head]
+      if (!head) {
+        this.#dropPollTimerWhenIdle()
+        return
+      }
+      let slot
+      try {
+        slot = this.shared ? this.shared.tryAcquire(head.owner) : this.local
+      } catch (error) {
+        head.fail(error)
+        continue
+      }
+      if (slot === undefined) {
+        if (!this.#pollTimer) {
+          this.#pollTimer = setTimeout(() => {
+            this.#pollTimer = undefined
+            this.#pump()
+          }, Math.min(this.#pollIntervalMs, MAX_TIMEOUT))
+        }
+        return
+      }
+      this.local++
+      const release = this.#lease(slot)
+      this.#dequeue()
+      head.finish(release, true)
+    }
+  }
+
+  /**
+   * A poll timer exists so a saturated provider is retried while someone still
+   * waits. With no waiter left it would keep the process alive for up to
+   * `pollIntervalMs`, so it is cancelled as soon as the queue empties, however
+   * the last waiter left.
+   */
+  #dropPollTimerWhenIdle() {
+    if (this.#head < this.#queue.length) return
+    if (!this.#pollTimer) return
+    clearTimeout(this.#pollTimer)
+    this.#pollTimer = undefined
+  }
+
+  #dequeue() {
+    this.#queue[this.#head] = undefined
+    this.#head++
+    if (this.#head === this.#queue.length) {
+      this.#queue.length = 0
+      this.#head = 0
+    } else if (this.#head > 32 && this.#head * 2 >= this.#queue.length) {
+      this.#queue.splice(0, this.#head)
+      this.#head = 0
     }
   }
 
@@ -417,6 +524,7 @@ class Budget {
       if (timer) clearTimeout(timer)
       if (this.shared) this.shared.release(slot)
       this.local--
+      this.#pump()
     }
     // A response body that is never drained would hold the slot forever, so the
     // lease is force released once it outlives any plausible request.
@@ -796,15 +904,16 @@ export default {
       const providerID = event.model.providerID
       // The hook carries the session and the agent, which is what makes a wait
       // attributable: without them the log says a request waited but not whose.
-      const owner = { sessionID: event.sessionID, agent: event.agent, providerID }
+      const owner = { sessionID: event.sessionID, agent: event.agent, providerID, kind: event.kind ?? "unknown" }
       const group = groupOf(providerID)
       const acquireTimeoutMs = timingFor(providerID, "acquireTimeoutMs")
       const responseTimeoutMs = timingFor(providerID, "responseTimeoutMs")
       const who = whoOf(event)
+      const kind = event.kind ?? "unknown"
       const started = Date.now()
       requestContexts.set(event.request, { sessionID: event.sessionID, providerID, group })
       if (budget.saturated && options.log) {
-        const line = `${providerID}: waiting for a free slot (local=${budget.local}/${budget.limit}) for ${who}`
+        const line = `${providerID}: waiting for a free slot (local=${budget.local}/${budget.limit}) for ${who} kind=${kind}`
         console.error(`[opencode-gate-plugin] ${line}`)
         writeLog(options.logFile, `wait ${line}`)
       }
@@ -826,8 +935,8 @@ export default {
         return
       }
       const waited = Date.now() - started
-      if (waited > 0 && options.log) {
-        writeLog(options.logFile, `acquired ${providerID} waited=${waited}ms for ${who}`)
+      if (options.log) {
+        writeLog(options.logFile, `acquired ${providerID} waited=${waited}ms for ${who} kind=${kind}`)
       }
       // A response that never arrives leaves the lease held. The watchdog
       // releases it, and the response hook cancels the watchdog once the

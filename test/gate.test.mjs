@@ -543,3 +543,71 @@ test("an exhausted answer is recorded even after the watchdog released the lease
   const state = JSON.parse(readFileSync(join(lockDir, "exhausted.json"), "utf8"))
   assert.ok(state.p > Date.now(), "the allowance is recorded against the group")
 })
+
+test("the wait and acquired log lines record the request kind", async () => {
+  const { hooks, lockDir } = await harness({ p: { concurrency: 1 } }, { log: true })
+  const held = request()
+  await hooks["http.request"]({ model: { providerID: "p" }, request: held, sessionID: "ses_kind", kind: "primary" })
+
+  const second = request()
+  const waiting = hooks["http.request"]({ model: { providerID: "p" }, request: second, sessionID: "ses_kind", kind: "title" })
+  await sleep(50)
+
+  const body = new ReadableStream({ start(controller) { controller.close() } })
+  await hooks["http.response"]({
+    model: { providerID: "p" },
+    request: held,
+    sessionID: "ses_kind",
+    response: new Response(body, { status: 200 }),
+  })
+  await waiting
+
+  const log = readFileSync(join(lockDir, "gate.log"), "utf8")
+  assert.match(log, /wait p: waiting for a free slot \(local=1\/1\) for ses_kind kind=title/)
+  assert.match(log, /acquired p waited=\d+ms for ses_kind kind=title/)
+  // The holder's own acquisition logs immediately, so a hook that hardcoded
+  // one kind would fail here instead of passing on a single sample.
+  assert.match(log, /acquired p waited=\d+ms for ses_kind kind=primary/)
+})
+
+test("waiters are admitted in arrival order", async () => {
+  const { hooks } = await harness({ p: { concurrency: 1 } })
+  const held = request()
+  await hooks["http.request"]({ model: { providerID: "p" }, request: held, sessionID: "ses_fifo" })
+
+  const admitted = []
+  const started = Date.now()
+  const arrive = async (tag, delayMs) => {
+    await sleep(delayMs)
+    const req = request()
+    await hooks["http.request"]({ model: { providerID: "p" }, request: req, sessionID: `ses_${tag}` })
+    admitted.push(`${tag}@${Date.now() - started}`)
+    const body = new ReadableStream({ start(controller) { controller.close() } })
+    await hooks["http.response"]({
+      model: { providerID: "p" },
+      request: req,
+      sessionID: `ses_${tag}`,
+      response: new Response(body, { status: 200 }),
+    })
+  }
+  const first = arrive("first", 0)
+  await sleep(30)
+  const second = arrive("second", 0)
+  await sleep(30)
+  // Neither waiter may complete while the holder owns the only slot: if the
+  // gate admitted them ungated, the order below would pass without FIFO.
+  assert.equal(admitted.length, 0, `waiters completed before release: ${admitted.join(", ")}`)
+  const released = hooks["http.response"]({
+    model: { providerID: "p" },
+    request: held,
+    sessionID: "ses_fifo",
+    response: new Response(new ReadableStream({ start(controller) { controller.close() } }), { status: 200 }),
+  })
+  await Promise.all([first, second, released])
+
+  assert.deepEqual(
+    admitted.map((entry) => entry.split("@")[0]),
+    ["first", "second"],
+    `admission order was ${admitted.join(", ")}`,
+  )
+})

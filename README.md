@@ -321,8 +321,8 @@ The full picture, including what was measured, is in
 
 ```
 setup limits: aireiter->aireiter-plan(2), aireiter-anthropic->aireiter-plan(2), opencode-go->opencode-go(4) ...
-wait aireiter: waiting for a free slot (local=2/2) for ses_9f21c4 (orchestrator)
-acquired aireiter waited=14692ms for ses_9f21c4 (orchestrator)
+wait aireiter: waiting for a free slot (local=2/2) for ses_9f21c4 (orchestrator) kind=primary
+acquired aireiter waited=14692ms for ses_9f21c4 (orchestrator) kind=primary
 response aireiter status=429 for ses_9f21c4 (orchestrator)
 hold aireiter: concurrency rejection 1/3, retrying the same model in 2000ms for ses_9f21c4 (orchestrator)
 release aireiter: abandoning the hold after 4 concurrency rejections for group "aireiter-plan" for ses_9f21c4 (orchestrator), leaving the chain to advance
@@ -349,7 +349,7 @@ A held slot also records who holds it, under
 `<lockDir>/<group>/slot-<n>/owner`:
 
 ```json
-{ "pid": 4021, "sessionID": "ses_9f21c4", "agent": "orchestrator", "providerID": "aireiter", "since": 1795368008350 }
+{ "pid": 4021, "sessionID": "ses_9f21c4", "agent": "orchestrator", "providerID": "aireiter", "kind": "primary", "since": 1795368008350 }
 ```
 
 The slot directory is the only state a waiter needs, so the gate keeps that file
