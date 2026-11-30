@@ -414,6 +414,7 @@ class Budget {
           const at = this.#queue.indexOf(entry, this.#head)
           if (at !== -1) this.#queue.splice(at, 1)
         }
+        this.#dropPollTimerWhenIdle()
         resolve(value)
       }
       entry.fail = (error) => {
@@ -422,6 +423,7 @@ class Budget {
         if (entry.timer) clearTimeout(entry.timer)
         const at = this.#queue.indexOf(entry, this.#head)
         if (at !== -1) this.#queue.splice(at, 1)
+        this.#dropPollTimerWhenIdle()
         reject(error)
       }
       // setTimeout clamps a delay above 2^31-1 ms to 1 ms, which would fire an
@@ -437,6 +439,9 @@ class Budget {
           this.#pump()
         }, Math.min(Math.max(remaining, 0), MAX_TIMEOUT))
       }
+      // The timeout must stay ref'd: an unref'd timer lets the event loop drain
+      // mid-wait, which cancels the acquire and silently sends the request
+      // ungated (the suite caught this as ERR_TEST_FAILURE).
       arm()
       this.#queue.push(entry)
       try {
@@ -458,7 +463,10 @@ class Budget {
   #pump() {
     while (this.local < this.limit) {
       const head = this.#queue[this.#head]
-      if (!head) return
+      if (!head) {
+        this.#dropPollTimerWhenIdle()
+        return
+      }
       let slot
       try {
         slot = this.shared ? this.shared.tryAcquire(head.owner) : this.local
@@ -480,6 +488,19 @@ class Budget {
       this.#dequeue()
       head.finish(release, true)
     }
+  }
+
+  /**
+   * A poll timer exists so a saturated provider is retried while someone still
+   * waits. With no waiter left it would keep the process alive for up to
+   * `pollIntervalMs`, so it is cancelled as soon as the queue empties, however
+   * the last waiter left.
+   */
+  #dropPollTimerWhenIdle() {
+    if (this.#head < this.#queue.length) return
+    if (!this.#pollTimer) return
+    clearTimeout(this.#pollTimer)
+    this.#pollTimer = undefined
   }
 
   #dequeue() {
