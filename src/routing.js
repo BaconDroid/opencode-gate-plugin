@@ -139,6 +139,32 @@ export function parseResetSeconds(text) {
   return undefined
 }
 
+/**
+ * True when a 402 is the plan's daily quota, not a transient gateway relay.
+ *
+ * QCode answers `insufficient_quota` / `daily_cost_limit_exceeded` when the
+ * daily allowance is gone (resets 00:00 Beijing); a plain
+ * `INSUFFICIENT_BALANCE` is a temporary service condition and must keep the
+ * short default TTL so the provider is retried soon.
+ */
+export function isDailyQuotaExhausted(status, text) {
+  if (status !== 402 || !text) return false
+  return /insufficient_quota|daily_cost_limit_exceeded/i.test(text)
+}
+
+/**
+ * Milliseconds until the next midnight at a fixed UTC offset (minutes).
+ *
+ * Used when the body names a daily quota but carries no parseable reset
+ * timestamp: QCode's daily limit resets at 00:00 Beijing (UTC+480).
+ * Exactly midnight yields 0 so the mark expires at the reset boundary.
+ */
+export function msUntilDailyReset(now = Date.now(), utcOffsetMinutes = 0) {
+  const offsetMs = utcOffsetMinutes * 60_000
+  const intoDay = (((now + offsetMs) % 86_400_000) + 86_400_000) % 86_400_000
+  return intoDay === 0 ? 0 : 86_400_000 - intoDay
+}
+
 
 /**
  * Appends the local fallback to a chain.

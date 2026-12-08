@@ -142,6 +142,18 @@ const DEFAULTS = {
    */
   holdReleaseForRetryAfter: false,
   /**
+   * Keep a slot for this many milliseconds after its response ends, whatever
+   * the status and whether or not the response carries `Retry-After`. A
+   * provider that counts a finished request as in flight for a fixed grace
+   * period rejects the next waiter admitted the instant the body closes, and
+   * says so nowhere: this is the time-based stand-in for that silence.
+   *
+   * 0 (the default) releases the moment the body ends. A per-provider entry
+   * overrides this value, so only a provider observed to behave this way pays
+   * the hold.
+   */
+  holdReleaseMs: 0,
+  /**
    * Route a request to the next model in the agent's chain when the provider
    * of the current model is saturated, instead of waiting for a slot. When the
    * provider frees up, the next request goes back to the head of the chain.
@@ -204,6 +216,8 @@ function resolveOptions(raw) {
   if (!Number.isFinite(options.maxConcurrencyHolds) || options.maxConcurrencyHolds < 0)
     options.maxConcurrencyHolds = DEFAULTS.maxConcurrencyHolds
   options.holdReleaseForRetryAfter = options.holdReleaseForRetryAfter === true
+  if (!Number.isFinite(options.holdReleaseMs) || options.holdReleaseMs < 0)
+    options.holdReleaseMs = DEFAULTS.holdReleaseMs
   if (typeof options.lockDir !== "string" || options.lockDir.length === 0) options.lockDir = DEFAULTS.lockDir
   // The log follows the lock directory, so a deployment that moves its locks
   // keeps its log. It is on by default only for the deployment's own directory:
@@ -629,10 +643,17 @@ export default {
     for (const [providerID, entry] of Object.entries(options.providers)) {
       if (!entry || typeof entry !== "object") continue
       const requested = entry.responseTimeoutMs
-      if (!Number.isFinite(requested) || requested <= options.maxHoldMs) continue
-      const line = `${providerID}: responseTimeoutMs ${requested} exceeds maxHoldMs ${options.maxHoldMs}; using ${options.maxHoldMs}`
-      console.error(`[opencode-gate-plugin] ${line}`)
-      if (options.log) writeLog(options.logFile, `conflict ${line}`)
+      if (Number.isFinite(requested) && requested > options.maxHoldMs) {
+        const line = `${providerID}: responseTimeoutMs ${requested} exceeds maxHoldMs ${options.maxHoldMs}; using ${options.maxHoldMs}`
+        console.error(`[opencode-gate-plugin] ${line}`)
+        if (options.log) writeLog(options.logFile, `conflict ${line}`)
+      }
+      const hold = entry.holdReleaseMs
+      if (Number.isFinite(hold) && hold > options.maxHoldMs) {
+        const holdLine = `${providerID}: holdReleaseMs ${hold} exceeds maxHoldMs ${options.maxHoldMs}; the lease ends the hold early`
+        console.error(`[opencode-gate-plugin] ${holdLine}`)
+        if (options.log) writeLog(options.logFile, `conflict ${holdLine}`)
+      }
     }
 
     if (options.log) {
@@ -989,13 +1010,27 @@ export default {
         const buffered = await bufferBody(response.body)
         if (buffered.text && Routing.isExhaustedResponse(response.status, buffered.text)) {
           const resetSeconds = Routing.parseResetSeconds(buffered.text)
-          const until = Date.now() + (resetSeconds ? resetSeconds * 1000 : options.routing.exhaustedTtlMs)
-          if (!exhaustedProviders().has(providerID)) {
+          const entry = options.providers[providerID]
+          const dailyOffset =
+            entry && typeof entry === "object" ? entry.dailyResetUtcOffsetMinutes : undefined
+          const daily = Number.isFinite(dailyOffset)
+            && Routing.isDailyQuotaExhausted(response.status, buffered.text)
+          const dailyMs = daily ? Routing.msUntilDailyReset(Date.now(), dailyOffset) : undefined
+          const until = Date.now()
+            + (resetSeconds ? resetSeconds * 1000 : dailyMs ?? options.routing.exhaustedTtlMs)
+          const state = readExhausted()
+          const group = groupOf(providerID)
+          const current = state[group]
+          // A later deadline wins: a short TTL already recorded must not keep
+          // a daily-quota 402 from holding the provider until the real reset.
+          if (!Number.isFinite(current) || current < until) {
             markExhausted(providerID, until)
             if (options.log) {
               const when = resetSeconds
                 ? `resets in ${Math.round(resetSeconds / 3600)}h`
-                : `for ${Math.round(options.routing.exhaustedTtlMs / 60000)}min`
+                : daily
+                  ? `the daily reset in ${Math.round((dailyMs ?? 0) / 60000)}min`
+                  : `for ${Math.round(options.routing.exhaustedTtlMs / 60000)}min`
               const line = `${providerID}: allowance exhausted, skipping it until it ${when}`
               console.error(`[opencode-gate-plugin] ${line}`)
               writeLog(options.logFile, `exhausted ${line}`)
@@ -1014,20 +1049,31 @@ export default {
       leases.delete(event.request)
       if (lease.watchdog) clearTimeout(lease.watchdog)
 
-      // With `holdReleaseForRetryAfter` the slot outlives the response by the
-      // provider's `Retry-After`, because the provider may still count the
-      // finished request as in flight. The lease's own `maxHoldMs` timer is not
-      // cancelled, so it still force-releases a slot that is being held, and
-      // `release` ignores the second call.
-      let holdMs
+      // With `holdReleaseForRetryAfter` or a `holdReleaseMs` the slot outlives
+      // the response: the first because the provider's `Retry-After` says the
+      // finished request still counts as in flight, the second because a
+      // provider may keep counting it for a fixed grace period the response
+      // never reports. When both name a hold, the longer one wins. The lease's
+      // own `maxHoldMs` timer is not cancelled, so it still force-releases a
+      // slot that is being held, and `release` ignores the second call.
+      const fixedHoldMs = timingFor(lease.providerID, "holdReleaseMs")
+      let holdMs = fixedHoldMs > 0 ? fixedHoldMs : undefined
+      if (holdMs !== undefined && options.log) {
+        const line = `${lease.providerID}: holding the slot ${holdMs}ms after the response (holdReleaseMs)`
+        console.error(`[opencode-gate-plugin] ${line}`)
+        writeLog(options.logFile, `hold-release ${line}`)
+      }
       if (options.holdReleaseForRetryAfter) {
         const requested = parseRetryAfterMs(response.headers.get("retry-after"))
-        if (requested !== undefined) holdMs = Math.min(requested, MAX_RETRY_AFTER_HOLD_MS)
-        if (holdMs !== undefined && options.log) {
-          const capped = requested > holdMs ? ` (capped from ${requested}ms)` : ""
-          const line = `${lease.providerID}: holding the slot ${holdMs}ms for Retry-After${capped}`
-          console.error(`[opencode-gate-plugin] ${line}`)
-          writeLog(options.logFile, `retry-after ${line}`)
+        if (requested !== undefined) {
+          const retryHoldMs = Math.min(requested, MAX_RETRY_AFTER_HOLD_MS)
+          if (holdMs === undefined || retryHoldMs > holdMs) holdMs = retryHoldMs
+          if (options.log) {
+            const capped = requested > MAX_RETRY_AFTER_HOLD_MS ? ` (capped from ${requested}ms)` : ""
+            const line = `${lease.providerID}: holding the slot ${retryHoldMs}ms for Retry-After${capped}`
+            console.error(`[opencode-gate-plugin] ${line}`)
+            writeLog(options.logFile, `retry-after ${line}`)
+          }
         }
       }
       let finished = false

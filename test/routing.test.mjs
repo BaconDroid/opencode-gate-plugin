@@ -18,6 +18,8 @@ import {
   selectModelWhenExhausted,
   isExhaustedResponse,
   parseResetSeconds,
+  isDailyQuotaExhausted,
+  msUntilDailyReset,
   selectLocalFallback,
 } from "../src/routing.js"
 
@@ -198,6 +200,27 @@ test("the reset time is read out of an exhaustion message", () => {
   assert.equal(parseResetSeconds("usage limit reached, resets in 45m"), undefined)
   assert.equal(parseResetSeconds("no reset time here"), undefined)
   assert.equal(parseResetSeconds(undefined), undefined)
+})
+
+test("a daily quota 402 is told apart from a transient balance relay", () => {
+  assert.equal(isDailyQuotaExhausted(402, '{"code":"daily_cost_limit_exceeded"}'), true)
+  assert.equal(isDailyQuotaExhausted(402, '{"error":{"type":"insufficient_quota"}}'), true)
+  assert.equal(isDailyQuotaExhausted(402, '{"code":"INSUFFICIENT_BALANCE"}'), false)
+  assert.equal(isDailyQuotaExhausted(402, ""), false)
+  assert.equal(isDailyQuotaExhausted(429, "insufficient_quota"), false)
+  assert.equal(isDailyQuotaExhausted(400, "insufficient_quota"), false)
+})
+
+test("the daily reset is the next midnight at the configured offset", () => {
+  // 2026-12-08T16:00:00Z is 2026-12-09T00:00 in Beijing (UTC+480).
+  const atBeijingMidnight = Date.UTC(2026, 11, 8, 16, 0, 0)
+  assert.equal(msUntilDailyReset(atBeijingMidnight, 480), 0)
+  // One hour before that midnight.
+  assert.equal(msUntilDailyReset(atBeijingMidnight - 3_600_000, 480), 3_600_000)
+  // One hour after: the next Beijing midnight is 23h away.
+  assert.equal(msUntilDailyReset(atBeijingMidnight + 3_600_000, 480), 23 * 3_600_000)
+  // UTC+0: at 12:00Z the next midnight is 12h away.
+  assert.equal(msUntilDailyReset(Date.UTC(2026, 11, 8, 12, 0, 0), 0), 12 * 3_600_000)
 })
 
 test("an exhausted budget group takes every provider that draws from it", () => {

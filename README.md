@@ -129,7 +129,9 @@ generous quota does not hold back one with a tight quota.
 | `concurrency` | Requests that may be in flight for this provider. `0` disables gating for it. |
 | `group` | The budget the provider draws from. Optional; defaults to the provider id. |
 | `acquireTimeoutMs` | Overrides the global one for this provider. Useful for a provider with one slot, where a long wait is cheaper than an ungated request. |
+| `dailyResetUtcOffsetMinutes` | With a daily-quota 402 (`insufficient_quota` / `daily_cost_limit_exceeded`), hold the provider exhausted until the next midnight at this UTC offset instead of the default TTL. QCode resets at 00:00 Beijing: `480`. |
 | `responseTimeoutMs` | Overrides the global one for this provider. A provider with a long generation keeps the global watchdog, a slow-answering one gets a shorter leash. |
+| `holdReleaseMs` | Overrides the global one for this provider. Use it when one provider needs a post-response hold and the others do not. |
 
 An entry may also stay a bare number, as `"llama.cpp": 1`, when it needs no
 overrides.
@@ -157,6 +159,7 @@ A provider that is not listed is not gated.
 | `concurrencyRetryDelayMs` | `2000` | How long to wait before retrying a request the provider rejected for concurrency. The provider's `Retry-After` wins when it asks for longer. |
 | `maxConcurrencyHolds` | `3` | How many concurrency rejections in a row the gate holds one session on one budget group before it stops answering the retry hook. Past the cap the decision is the host's again, and oh-my-opencode-slim absorbs up to its `fallback.maxRetries` further host retries before it switches the session's model - that hand-over is what lets a long saturation make progress. See below. |
 | `holdReleaseForRetryAfter` | `false` | Keep the slot for the provider's `Retry-After` after the response ends, in case the provider still counts the finished request as in flight. Capped at 60s and always ended by `maxHoldMs`. Off by default: releasing the instant the body ends has been correct for every provider observed, and holding costs throughput. |
+| `holdReleaseMs` | `0` | Keep the slot for this many milliseconds after the response ends, whatever the status and whether or not a `Retry-After` says so, for a provider whose slot is not free the instant the body closes. When both holds apply the longer one wins, and `maxHoldMs` still ends it. |
 
 ## How it works
 

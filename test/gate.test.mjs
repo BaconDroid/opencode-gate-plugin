@@ -385,6 +385,46 @@ test("a slot held for Retry-After is still force-released by maxHoldMs", async (
   assert.equal(slots("p").length, 0)
 })
 
+test("with holdReleaseMs off, a response does not hold the slot", async () => {
+  const { hooks, slots } = await harness({ p: { concurrency: 1 } })
+  assert.equal(await rejectedWith(hooks, slots, {}), 0)
+})
+
+test("with holdReleaseMs, the slot is held after the response ends", async () => {
+  const { hooks, slots } = await harness({ p: { concurrency: 1, holdReleaseMs: 600 } })
+  assert.equal(await rejectedWith(hooks, slots, {}), 1)
+  await sleep(300)
+  assert.equal(slots("p").length, 1, "the slot is still held half way through holdReleaseMs")
+  await sleep(500)
+  assert.equal(slots("p").length, 0, "the slot is free after holdReleaseMs")
+})
+
+test("a global holdReleaseMs holds the slot too", async () => {
+  const { hooks, slots } = await harness({ p: { concurrency: 1 } }, { holdReleaseMs: 600 })
+  assert.equal(await rejectedWith(hooks, slots, {}), 1)
+  await sleep(900)
+  assert.equal(slots("p").length, 0, "the slot is free after the global holdReleaseMs")
+})
+
+test("the longer of holdReleaseMs and Retry-After wins", async () => {
+  const { hooks, slots } = await harness(
+    { p: { concurrency: 1, holdReleaseMs: 1500 } },
+    { holdReleaseForRetryAfter: true },
+  )
+  assert.equal(await rejectedWith(hooks, slots, { "retry-after": "1" }), 1)
+  await sleep(1200)
+  assert.equal(slots("p").length, 1, "the longer holdReleaseMs wins over the shorter Retry-After")
+  await sleep(600)
+  assert.equal(slots("p").length, 0, "the slot is free after holdReleaseMs")
+})
+
+test("a slot held for holdReleaseMs is still force-released by maxHoldMs", async () => {
+  const { hooks, slots } = await harness({ p: { concurrency: 1, holdReleaseMs: 30000 } }, { maxHoldMs: 600 })
+  assert.equal(await rejectedWith(hooks, slots, {}), 1)
+  await sleep(900)
+  assert.equal(slots("p").length, 0)
+})
+
 test("logging is off by default for a lock directory that is not the deployment's", async () => {
   const quiet = await harness({ p: { concurrency: 1 } })
   assert.equal(existsSync(join(quiet.lockDir, "gate.log")), false)
