@@ -95,16 +95,23 @@ export function defaultConfigPath() {
  * rotation. An exhausted provider cannot answer until its quota resets, so
  * routing to it wastes the request.
  *
- * Both providers measured on 2026-11-22 are covered:
+ * Measured cases:
  *   `commandcode` -> 400 "You have insufficient credits to make this request."
+ *                    (2026-11-22)
  *   `opencode-go` -> 429 "OpenCode Go usage limit reached (monthly, resets
- *                    in 15d 8h)."
+ *                    in 15d 8h)." (2026-11-22)
+ *   `open-design` -> 400 "No available sellers for model 'minimax-m3.1-flash'."
+ *                    (2026-12-11) - the plan lists the model but the vendor's
+ *                    seller pool is empty, so every request is refused until
+ *                    sellers return. Treated as exhaustion so the session's
+ *                    chain advances instead of retrying a request the vendor
+ *                    will keep refusing.
  */
 export function isExhaustedResponse(status, text) {
   if (status === 402) return true
   if (status !== 429 && status !== 400) return false
   if (!text) return false
-  return /insufficient credit|usage limit reached|quota exceeded|billing|out of credit|plan does not|package has expired|subscribe to go/i.test(
+  return /insufficient credit|insufficient_quota|usage limit reached|quota exceeded|quota has been exhausted|billing|out of credit|plan does not|package has expired|subscribe to go|no available sellers/i.test(
     text,
   )
 }
@@ -135,6 +142,19 @@ export function parseResetSeconds(text) {
       const seconds = Math.floor((when - Date.now()) / 1000)
       if (seconds > 0) return seconds
     }
+  }
+  // Alibaba's token-plan answers "The quota will reset at 12-28 16:00:00 UTC."
+  // with no year; take the coming occurrence of that month and day.
+  const shortDate = /resets? (?:at|on)\s+(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/i.exec(text)
+  if (shortDate) {
+    const [, month, day, hour, minute, second] = shortDate
+    const at = (year) =>
+      Date.UTC(year, Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second ?? 0))
+    const now = Date.now()
+    const thisYear = at(new Date(now).getUTCFullYear())
+    const when = thisYear > now ? thisYear : at(new Date(now).getUTCFullYear() + 1)
+    const seconds = Math.floor((when - now) / 1000)
+    if (seconds > 0) return seconds
   }
   return undefined
 }

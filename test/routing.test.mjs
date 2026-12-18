@@ -161,8 +161,8 @@ test("the head model is not chosen while it is still saturated", () => {
 })
 
 test("a saturated user model is not displaced", () => {
-  // Saturation is the gate's business: the provider answers again once a slot
-  // frees, so the session stays on the model the user chose.
+  // A saturated provider answers again once a slot frees, so the session
+  // stays on the model the user chose instead of displacing it.
   const chosen = selectModelWhenExhausted({
     chain: ["opencode-go/hy4", "commandcode/glm-5.3"],
     current: "llama.cpp/qwen3.6-35b-a3b",
@@ -188,6 +188,16 @@ test("an exhausted allowance is told apart from a saturated provider", () => {
   assert.equal(isExhaustedResponse(429, "Too many concurrent requests, at most 2 in flight."), false)
   assert.equal(isExhaustedResponse(402, ""), true)
   assert.equal(isExhaustedResponse(200, "insufficient credits"), false)
+  // OpenDesign answers 400 when the plan lists a model the seller pool has none of.
+  assert.equal(
+    isExhaustedResponse(400, "No available sellers for model 'minimax-m3.1-flash'. Unusual bug? Email support@surplusintelligence.ai"),
+    true,
+  )
+  // Alibaba's token-plan answers 429, not 402, when its monthly quota is gone.
+  assert.equal(
+    isExhaustedResponse(429, '{"error":{"message":"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-28 16:00:00 UTC.","type":"insufficient_quota","code":"insufficient_quota"}}'),
+    true,
+  )
 })
 
 test("the reset time is read out of an exhaustion message", () => {
@@ -200,6 +210,12 @@ test("the reset time is read out of an exhaustion message", () => {
   assert.equal(parseResetSeconds("usage limit reached, resets in 45m"), undefined)
   assert.equal(parseResetSeconds("no reset time here"), undefined)
   assert.equal(parseResetSeconds(undefined), undefined)
+  // Alibaba's reset carries no year; the coming occurrence of that month and day is taken.
+  const alibaba = "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-28 16:00:00 UTC."
+  const now = Date.now()
+  const thisYear = Date.UTC(new Date(now).getUTCFullYear(), 11, 28, 16, 0, 0)
+  const when = thisYear > now ? thisYear : Date.UTC(new Date(now).getUTCFullYear() + 1, 11, 28, 16, 0, 0)
+  assert.ok(Math.abs(parseResetSeconds(alibaba) - Math.floor((when - now) / 1000)) <= 2)
 })
 
 test("a daily quota 402 is told apart from a transient balance relay", () => {
